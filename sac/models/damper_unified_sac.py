@@ -32,9 +32,6 @@ def _flat_gradients(
     )
 
 
-GRADIENT_NORM_EPSILON = 1e-6
-
-
 def _set_two_task_etagrad(
     parameters: Tuple[nn.Parameter, ...],
     return_gradients: Tuple[Optional[th.Tensor], ...],
@@ -47,8 +44,7 @@ def _set_two_task_etagrad(
     Surgery"): a single interpolation parameter ``eta`` in [0, 1] spans the
     cap-only and norm-balanced DAMPER variants.
 
-        n_R = ||r||,            n_T = ||t||
-        if n_T <= eps or n_R <= eps:  g = r            (numerical guard)
+        n_R = max(||r||, eps),  n_T = max(||t||, eps)
         u_R = r / n_R,          u_T = t / n_T
         c   = <u_R, u_T>
         u~_T = u_T - c * u_R   if c < 0 else u_T      (return-priority projection)
@@ -66,28 +62,30 @@ def _set_two_task_etagrad(
 
     For every eta the merged gradient stays positively aligned with the return
     gradient (r^T g > 0), so return priority is preserved across the whole
-    interpolation range. If either norm is at or below ``GRADIENT_NORM_EPSILON``
-    the surgery is skipped and the raw return gradient is used.
+    interpolation range. An absent or all-zero objective falls back to the
+    other task's raw gradient.
 
     Returns (cosine, return_norm, temporal_norm, w) for logging.
     """
     return_flat = _flat_gradients(parameters, return_gradients)
     temporal_flat = _flat_gradients(parameters, temporal_gradients)
-    return_norm = th.linalg.vector_norm(return_flat)
-    temporal_norm = th.linalg.vector_norm(temporal_flat)
-    return_norm_val = float(return_norm.item())
-    temporal_norm_val = float(temporal_norm.item())
+    return_norm_sq = th.dot(return_flat, return_flat)
+    temporal_norm_sq = th.dot(temporal_flat, temporal_flat)
+    epsilon = th.finfo(return_flat.dtype).eps
+    has_return = bool(return_norm_sq.item() > 0.0)
+    has_temporal = bool(temporal_norm_sq.item() > 0.0)
 
     cosine = 0.0
+    return_norm_val = 0.0
+    temporal_norm_val = 0.0
     w_val = 0.0
 
-    if (
-        temporal_norm_val <= GRADIENT_NORM_EPSILON
-        or return_norm_val <= GRADIENT_NORM_EPSILON
-    ):
-        # Numerical guard: skip the surgery and use the raw return gradient.
-        merged = return_flat
-    else:
+    if has_return and has_temporal:
+        return_norm = return_norm_sq.sqrt().clamp_min(epsilon)
+        temporal_norm = temporal_norm_sq.sqrt().clamp_min(epsilon)
+        return_norm_val = float(return_norm.item())
+        temporal_norm_val = float(temporal_norm.item())
+
         unit_return = return_flat / return_norm
         unit_temporal = temporal_flat / temporal_norm
         cosine_t = th.dot(unit_return, unit_temporal)
@@ -107,6 +105,14 @@ def _set_two_task_etagrad(
         w_val = float(w.item())
 
         merged = (return_norm / (1.0 + eta)) * (unit_return + w * projected_temporal)
+    elif has_return:
+        merged = return_flat
+        return_norm_val = float(return_norm_sq.sqrt().item())
+    elif has_temporal:
+        merged = temporal_flat
+        temporal_norm_val = float(temporal_norm_sq.sqrt().item())
+    else:
+        merged = th.zeros_like(return_flat)
 
     offset = 0
     for parameter in parameters:
